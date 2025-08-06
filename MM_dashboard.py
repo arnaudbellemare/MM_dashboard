@@ -252,19 +252,27 @@ def fetch_kraken_data(coin="BTC", days=7, timeframe="5m"):
         return df.dropna(subset=['date_time']).sort_values("date_time").reset_index(drop=True)
     except Exception as e: st.error(f"Error fetching Kraken {timeframe} data: {e}"); return pd.DataFrame()
 
-def get_valid_expiration_options(current_date_utc):
-    instruments = fetch_instruments()
-    if not instruments: return [] # Returns an empty list
+# ===== THIS IS THE CRITICAL FIX =====
+def get_valid_expiration_options(current_date_utc, instruments_list, coin):
+    """
+    Correctly filters expiration dates for the selected coin from the master instrument list.
+    """
+    if not instruments_list: return []
     exp_dates = set()
-    for instr in instruments:
+    for instr in instruments_list:
         try:
-            parts = instr.get("instrument_name", "").split("-")
-            if len(parts) >= 3 and parts[-1] in ['C', 'P']:
-                expiry_date = dt.datetime.strptime(parts[1], "%d%b%y").replace(tzinfo=dt.timezone.utc, hour=8)
-                if expiry_date > current_date_utc: exp_dates.add(expiry_date)
-        except Exception: continue
-    return sorted(list(exp_dates)) # This returns a LIST of datetime.datetime objects
-
+            instr_name = instr.get("instrument_name", "")
+            # This 'if' statement is the crucial fix. It ensures we only look at BTC or ETH instruments.
+            if instr_name.startswith(f"{coin}-"):
+                parts = instr_name.split("-")
+                if len(parts) >= 3 and parts[-1] in ['C', 'P']:
+                    expiry_date = dt.datetime.strptime(parts[1], "%d%b%y").replace(tzinfo=dt.timezone.utc, hour=8)
+                    if expiry_date > current_date_utc:
+                        exp_dates.add(expiry_date)
+        except Exception:
+            continue
+    return sorted(list(exp_dates))
+# ==================================
 def get_option_instruments(instruments, option_type, expiry_str, coin):
     return sorted([i["instrument_name"] for i in instruments if i.get("instrument_name","").startswith(f"{coin}-{expiry_str}") and i.get("instrument_name","").endswith(f"-{option_type}")])
 
