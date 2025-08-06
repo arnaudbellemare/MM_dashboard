@@ -304,31 +304,40 @@ def build_ticker_list(dft_latest, ticker_data):
             continue
     return sorted(tl, key=lambda x: x['strike'])
 
-def plot_delta_balance(ticker_list, spot_price):
+def plot_delta_balance(ticker_list, spot_price, coin_symbol):
     st.subheader("Put vs Call Delta Balance (OI Weighted)")
-    if not ticker_list or pd.isna(spot_price): st.info("Data insufficient for Delta Balance plot."); return
+    if not ticker_list or pd.isna(spot_price): 
+        st.info("Data insufficient for Delta Balance plot.")
+        return
     try:
         calls_delta = sum(i["delta"] * i["open_interest"] for i in ticker_list if i["option_type"] == "C" and pd.notna(i["delta"]) and pd.notna(i["open_interest"]))
         puts_delta = sum(i["delta"] * i["open_interest"] for i in ticker_list if i["option_type"] == "P" and pd.notna(i["delta"]) and pd.notna(i["open_interest"]))
         data = pd.DataFrame({'Option Type': ['Calls', 'Puts'], 'Total Weighted Delta': [calls_delta, abs(puts_delta)]})
-        fig = px.bar(data, x='Option Type', y='Total Weighted Delta', color='Option Type', color_discrete_map={"Calls": "mediumseagreen", "Puts": "lightcoral"}, title='Put vs Call Delta Balance (OI Weighted)', labels={'Total Weighted Delta': 'Absolute Total Delta * OI'})
+        fig = px.bar(data, x='Option Type', y='Total Weighted Delta', color='Option Type', color_discrete_map={"Calls": "mediumseagreen", "Puts": "lightcoral"}, title=f'Put vs Call Delta Balance ({coin_symbol})', labels={'Total Weighted Delta': 'Absolute Total Delta * OI'})
         net_delta = calls_delta + puts_delta
-        fig.add_annotation(text=f"Net Delta Exposure (Market): {net_delta:,.2f}", align='center', showarrow=False, xref='paper', yref='paper', x=0.5, y=1.05, font=dict(size=14, color="blue" if net_delta > 0 else "red" if net_delta < 0 else "grey"))
+        fig.add_annotation(text=f"Net Delta Exposure (Market): {net_delta:,.2f} {coin_symbol}", align='center', showarrow=False, xref='paper', yref='paper', x=0.5, y=1.05, font=dict(size=14, color="blue" if net_delta > 0 else "red" if net_delta < 0 else "grey"))
         st.plotly_chart(fig, use_container_width=True)
-    except Exception as e: st.error(f"Error plotting Delta Balance: {e}")
+    except Exception as e: 
+        st.error(f"Error plotting Delta Balance: {e}")
 
-def plot_open_interest_delta(ticker_list, spot_price):
+def plot_open_interest_delta(ticker_list, spot_price, coin_symbol):
     st.subheader("Open Interest & Delta Bubble Chart")
-    if not ticker_list or pd.isna(spot_price): st.info("Data insufficient for OI & Delta Bubble chart."); return
+    if not ticker_list or pd.isna(spot_price): 
+        st.info("Data insufficient for OI & Delta Bubble chart.")
+        return
     try:
         df = pd.DataFrame(ticker_list).dropna(subset=['strike', 'open_interest', 'delta', 'iv'])
-        if df.empty: st.info("No valid data for OI & Delta Bubble chart."); return
+        if df.empty: 
+            st.info("No valid data for OI & Delta Bubble chart.")
+            return
         df['moneyness'] = df['strike'] / spot_price
-        fig = px.scatter(df, x="strike", y="delta", size="open_interest", color="moneyness", color_continuous_scale=px.colors.diverging.RdYlBu_r, range_color=[0.8, 1.2], hover_data=["instrument", "open_interest", "iv"], size_max=50, title=f"Open Interest & Delta by Strike (Size=OI, Color=Moneyness vs Spot={spot_price:.0f})")
+        fig = px.scatter(df, x="strike", y="delta", size="open_interest", color="moneyness", color_continuous_scale=px.colors.diverging.RdYlBu_r, range_color=[0.8, 1.2], hover_data=["instrument", "open_interest", "iv"], size_max=50, title=f"OI & Delta by Strike ({coin_symbol} | Size=OI, Color=Moneyness vs Spot={spot_price:.0f})")
         fig.add_vline(x=spot_price, line_dash="dot", line_color="black", annotation_text="Spot")
-        fig.add_hline(y=0.5, line_dash="dot", line_color="grey"); fig.add_hline(y=-0.5, line_dash="dot", line_color="grey")
+        fig.add_hline(y=0.5, line_dash="dot", line_color="grey")
+        fig.add_hline(y=-0.5, line_dash="dot", line_color="grey")
         st.plotly_chart(fig, use_container_width=True)
-    except Exception as e: st.error(f"Error plotting OI & Delta Bubble chart: {e}")
+    except Exception as e: 
+        st.error(f"Error plotting OI & Delta Bubble chart: {e}")
 
 def filter_df_by_strike_range(df, spot_price, t_years, multiplier):
     if df.empty or 'k' not in df.columns or 'iv_close' not in df.columns: return df
