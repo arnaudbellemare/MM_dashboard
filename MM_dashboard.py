@@ -42,7 +42,6 @@ except Exception as e:
     st.error(f"Failed to connect to Bitget: {e}")
     logging.error(f"Failed to initialize Bitget exchange (exchange1): {e}", exc_info=True)
 
-
 ## Fetch and Filter Functions
 @st.cache_data(ttl=600)
 def fetch_instruments():
@@ -50,141 +49,112 @@ def fetch_instruments():
         resp = requests.get(URL_INSTRUMENTS, timeout=REQUEST_TIMEOUT); resp.raise_for_status()
         return resp.json().get("result", [])
     except Exception as e: st.error(f"Error fetching instruments: {e}"); return []
-import requests
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import streamlit as st
-import logging
 
-@st.cache_data(ttl=600, show_spinner=False)  # Cache for 10 minutes
+# ===== THIS IS THE MISSING FUNCTION THAT CAUSED THE ERROR =====
+def safe_get_in(keys, d, default=None):
+    """Safely access nested dictionary keys."""
+    for key in keys:
+        if isinstance(d, dict) and key in d:
+            d = d[key]
+        else:
+            return default
+    return d
+# =============================================================
+
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_ticker_batch(instrument_names):
-    """
-    Fetch ticker data for multiple instruments in fewer API calls.
-    Returns a dictionary mapping instrument_name to ticker data.
-    """
     ticker_data = {}
+    if not instrument_names:
+        return {}
     try:
-        # Attempt batch request (assumes API supports comma-separated instrument names)
         params = {"instrument_name": ",".join(instrument_names)}
         response = requests.get(URL_TICKER, params=params, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
-        results = response.json().get("result", {})
-        
-        # Handle API response format
+        results = response.json().get("result", [])
         if isinstance(results, list):
-            ticker_data = {instr: (data if data.get("instrument_name") == instr else {}) 
-                          for data in results for instr in instrument_names}
-        elif isinstance(results, dict):
-            ticker_data = {instr: results.get(instr, {}) for instr in instrument_names}
+            for item in results:
+                if 'instrument_name' in item:
+                    ticker_data[item['instrument_name']] = item
+        elif isinstance(results, dict) and "instrument_name" in results:
+             ticker_data[results["instrument_name"]] = results
         else:
-            logging.warning("Unexpected ticker batch response format.")
-            ticker_data = {instr: {} for instr in instrument_names}
+            raise ValueError("Unexpected batch ticker format")
     except Exception as e:
-        logging.warning(f"Batch ticker fetch failed: {e}. Falling back to individual requests.")
-        # Fallback to concurrent individual requests
+        logging.warning(f"Batch ticker fetch failed: {e}. Falling back to individual concurrent requests.")
         def fetch_single_ticker(instr):
             try:
                 r = requests.get(URL_TICKER, params={"instrument_name": instr}, timeout=REQUEST_TIMEOUT)
                 r.raise_for_status()
                 return instr, r.json().get("result", {})
-            except Exception as e_inner:
-                logging.warning(f"Error fetching ticker for {instr}: {e_inner}")
+            except Exception:
                 return instr, {}
-        
         with ThreadPoolExecutor(max_workers=10) as executor:
             future_to_instr = {executor.submit(fetch_single_ticker, instr): instr for instr in instrument_names}
             for future in as_completed(future_to_instr):
                 instr, data = future.result()
                 ticker_data[instr] = data
     return ticker_data
-@st.cache_data(ttl=600)  # Cache for 10 minutes
+
+@st.cache_data(ttl=600)
 def fetch_ticker(instr_name):
     try:
         r = requests.get(URL_TICKER, params={"instrument_name": instr_name}, timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
         return r.json().get("result", {})
-    except Exception as e:
-        logging.warning(f"Error fetching ticker {instr_name}: {e}")
+    except Exception:
         return None
+
 def params_historical(instrument_name, days=7):
     now = dt.datetime.now(dt.timezone.utc); start_dt = now - dt.timedelta(days=days)
     return {"from": int(start_dt.timestamp()), "to": int(now.timestamp()), "resolution": "5m", "instrument_name": instrument_name}
 
 @st.cache_data(ttl=60)
 def fetch_data(instruments_tuple, historical_lookback_days=7):
-    instr = list(instruments_tuple)
-    if not instr:
-        logging.warning("fetch_data: instruments_tuple is empty.")
+    instr_list = list(instruments_tuple)
+    if not instr_list:
         return pd.DataFrame()
     dfs = []
-    logging.info(f"fetch_data: Attempting to fetch data for {len(instr)} instruments with a lookback of {historical_lookback_days} days.")
-
-    for name_idx, name in enumerate(instr):
+    
+    progress_bar = st.progress(0, text="Fetching historical data...")
+    for i, name in enumerate(instr_list):
         try:
-            current_params = params_historical(name, days=historical_lookback_days)
-            if name_idx < 3 or "27JUN25-120000-C" in name: # Example condition
-                 logging.info(f"fetch_data: Fetching {name} (Params: {current_params})")
-
-            resp = requests.get(URL_MARK_PRICE, params=current_params, timeout=REQUEST_TIMEOUT)
+            params = params_historical(name, days=historical_lookback_days)
+            resp = requests.get(URL_MARK_PRICE, params=params, timeout=REQUEST_TIMEOUT)
             resp.raise_for_status()
-            raw_json_response = resp.json()
-            marks = safe_get_in(["result", "mark"], raw_json_response, default=[])
-
+            marks = safe_get_in(["result", "mark"], resp.json(), default=[])
             if marks:
                 df_temp = pd.DataFrame(marks, columns=COLUMNS)
                 df_temp["instrument_name"] = name
                 if not df_temp.empty and "ts" in df_temp.columns and df_temp["ts"].notna().any():
-                    if name_idx < 3 or "27JUN25-120000-C" in name:
-                        logging.info(f"fetch_data: Fetched {len(df_temp)} rows for {name}.")
                     dfs.append(df_temp)
-                else:
-                    logging.warning(f"fetch_data: No valid data rows in response for {name} (empty or no 'ts' column).")
-            else:
-                logging.warning(f"fetch_data: No 'mark' data array returned for {name}. Full response result keys: {raw_json_response.get('result', {}).keys() if isinstance(raw_json_response.get('result'), dict) else 'N/A'}")
-
         except requests.exceptions.HTTPError as http_err:
             if http_err.response.status_code == 400:
-                logging.warning(f"fetch_data: HTTP 400 (Bad Request) for {name} with lookback {historical_lookback_days} days. Likely no data for this period/instrument. Params: {current_params}")
+                logging.warning(f"fetch_data: HTTP 400 for {name}. Likely no historical data available.")
             else:
-                logging.error(f"fetch_data: HTTP error for {name}: {http_err}. Response text: {http_err.response.text if http_err.response else 'N/A'}")
+                logging.error(f"fetch_data: HTTP error for {name}: {http_err}")
         except Exception as e:
             logging.error(f"fetch_data: General error fetching data for {name}: {e}", exc_info=True)
         time.sleep(0.05)
+        progress_bar.progress((i + 1) / len(instr_list), text=f"Fetching historical data... ({i+1}/{len(instr_list)})")
+    
+    progress_bar.empty()
 
     if not dfs:
-        logging.warning(f"fetch_data: No dataframes were populated after trying all {len(instr)} instruments.")
         return pd.DataFrame()
 
     try:
-        dfc = pd.concat(dfs).reset_index(drop=True)
-        logging.info(f"fetch_data: Combined raw data shape before any processing: {dfc.shape}")
+        dfc = pd.concat(dfs, ignore_index=True)
         if dfc.empty: return pd.DataFrame()
-
         dfc['date_time'] = pd.to_datetime(dfc['ts'], unit='s', errors='coerce').dt.tz_localize('UTC')
         dfc = dfc.dropna(subset=['date_time'])
-        logging.info(f"fetch_data: Shape after to_datetime and dropna on 'date_time': {dfc.shape}")
-
-        dfc['k'] = dfc['instrument_name'].apply(lambda s: int(s.split('-')[2]) if isinstance(s, str) and len(s.split('-'))>2 and s.split('-')[2].isdigit() else np.nan)
-        dfc['option_type'] = dfc['instrument_name'].apply(lambda s: s.split('-')[-1] if isinstance(s, str) and len(s.split('-'))>2 else None)
-        dfc['expiry_datetime_col'] = dfc['instrument_name'].apply(lambda s: dt.datetime.strptime(s.split('-')[1], "%d%b%y").replace(tzinfo=dt.timezone.utc, hour=8) if isinstance(s, str) and len(s.split('-'))>1 else pd.NaT)
-        logging.info(f"fetch_data: Shape after adding k, option_type, expiry_datetime_col: {dfc.shape}")
-
-        required_cols_for_final_dropna = ['k', 'option_type', 'mark_price_close', 'iv_close', 'expiry_datetime_col']
-        initial_row_count_before_final_drop = len(dfc)
-        for col_to_check in required_cols_for_final_dropna:
-            if col_to_check in dfc.columns:
-                nan_count = dfc[col_to_check].isna().sum()
-                if nan_count > 0:
-                    logging.info(f"fetch_data: Before final dropna, '{col_to_check}' has {nan_count} NaNs (out of {initial_row_count_before_final_drop}).")
-            else:
-                logging.warning(f"fetch_data: Critical column '{col_to_check}' not found before final dropna!")
-
-        dfc = dfc.dropna(subset=required_cols_for_final_dropna)
-        logging.info(f"fetch_data: Final shape after dropna on {required_cols_for_final_dropna}: {dfc.shape}. ({initial_row_count_before_final_drop - len(dfc)} rows dropped)")
-
+        dfc['k'] = dfc['instrument_name'].apply(lambda s: int(s.split('-')[2]) if isinstance(s, str) and len(s.split('-')) > 2 and s.split('-')[2].isdigit() else np.nan)
+        dfc['option_type'] = dfc['instrument_name'].apply(lambda s: s.split('-')[-1] if isinstance(s, str) and len(s.split('-')) > 2 else None)
+        dfc['expiry_datetime_col'] = pd.to_datetime(dfc['instrument_name'].str.split('-').str[1], format='%d%b%y', errors='coerce').dt.tz_localize('UTC').replace(hour=8)
+        required_cols_final = ['k', 'option_type', 'mark_price_close', 'iv_close', 'expiry_datetime_col']
+        dfc = dfc.dropna(subset=required_cols_final)
         return dfc.sort_values("date_time") if not dfc.empty else pd.DataFrame()
     except Exception as e:
         st.error(f"Error processing fetched data: {e}")
-        logging.error(f"fetch_data: Error during final processing/concatenation: {e}", exc_info=True)
         return pd.DataFrame()
 # This function MUST be defined before any plotting function that uses it.
 def get_scaled_marker_sizes(sizes_raw, min_marker_size_px=5, max_marker_size_px=10):
