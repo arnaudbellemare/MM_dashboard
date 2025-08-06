@@ -3351,7 +3351,7 @@ def main():
     if not all_instruments_list: st.error("Failed to fetch instruments list."); st.stop()
     
     current_snapshot_time = st.session_state.snapshot_time # Use a local variable
-    valid_expiries = get_valid_expiration_options(current_snapshot_time)
+    valid_expiries = get_valid_expiration_options(current_snapshot_time, all_instruments_list, coin)
     if not valid_expiries: st.error(f"No valid expiries for {coin}."); st.stop()
 
     # --- New Logic to Find Expiry with Highest OI for Default ---
