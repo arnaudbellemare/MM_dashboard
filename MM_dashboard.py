@@ -16,6 +16,7 @@ import time
 from plotly.subplots import make_subplots
 import math
 import gc
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -42,6 +43,7 @@ except Exception as e:
     st.error(f"Failed to connect to Bitget: {e}")
     logging.error(f"Failed to initialize Bitget exchange (exchange1): {e}", exc_info=True)
 
+
 ## Fetch and Filter Functions
 @st.cache_data(ttl=600)
 def fetch_instruments():
@@ -50,7 +52,6 @@ def fetch_instruments():
         return resp.json().get("result", [])
     except Exception as e: st.error(f"Error fetching instruments: {e}"); return []
 
-# ===== THIS IS THE MISSING FUNCTION THAT CAUSED THE ERROR =====
 def safe_get_in(keys, d, default=None):
     """Safely access nested dictionary keys."""
     for key in keys:
@@ -59,13 +60,11 @@ def safe_get_in(keys, d, default=None):
         else:
             return default
     return d
-# =============================================================
 
 @st.cache_data(ttl=600, show_spinner=False)
 def fetch_ticker_batch(instrument_names):
     ticker_data = {}
-    if not instrument_names:
-        return {}
+    if not instrument_names: return {}
     try:
         params = {"instrument_name": ",".join(instrument_names)}
         response = requests.get(URL_TICKER, params=params, timeout=REQUEST_TIMEOUT)
@@ -104,21 +103,20 @@ def fetch_ticker(instr_name):
     except Exception:
         return None
 
-def params_historical(instrument_name, days=7):
-    now = dt.datetime.now(dt.timezone.utc); start_dt = now - dt.timedelta(days=days)
-    return {"from": int(start_dt.timestamp()), "to": int(now.timestamp()), "resolution": "5m", "instrument_name": instrument_name}
+def params_historical(instrument_name, days, snapshot_datetime):
+    start_dt = snapshot_datetime - dt.timedelta(days=days)
+    return {"from": int(start_dt.timestamp()), "to": int(snapshot_datetime.timestamp()), "resolution": "5m", "instrument_name": instrument_name}
 
 @st.cache_data(ttl=60)
-def fetch_data(instruments_tuple, historical_lookback_days=7):
+def fetch_data(instruments_tuple, historical_lookback_days, snapshot_datetime):
     instr_list = list(instruments_tuple)
     if not instr_list:
         return pd.DataFrame()
     dfs = []
-    
     progress_bar = st.progress(0, text="Fetching historical data...")
     for i, name in enumerate(instr_list):
         try:
-            params = params_historical(name, days=historical_lookback_days)
+            params = params_historical(name, days=historical_lookback_days, snapshot_datetime=snapshot_datetime)
             resp = requests.get(URL_MARK_PRICE, params=params, timeout=REQUEST_TIMEOUT)
             resp.raise_for_status()
             marks = safe_get_in(["result", "mark"], resp.json(), default=[])
@@ -130,109 +128,56 @@ def fetch_data(instruments_tuple, historical_lookback_days=7):
         except requests.exceptions.HTTPError as http_err:
             if http_err.response.status_code == 400:
                 logging.warning(f"fetch_data: HTTP 400 for {name}. Likely no historical data available.")
-            else:
-                logging.error(f"fetch_data: HTTP error for {name}: {http_err}")
         except Exception as e:
             logging.error(f"fetch_data: General error fetching data for {name}: {e}", exc_info=True)
         time.sleep(0.05)
         progress_bar.progress((i + 1) / len(instr_list), text=f"Fetching historical data... ({i+1}/{len(instr_list)})")
-    
     progress_bar.empty()
-
     if not dfs:
         return pd.DataFrame()
-
     try:
         dfc = pd.concat(dfs, ignore_index=True)
         if dfc.empty: return pd.DataFrame()
         dfc['date_time'] = pd.to_datetime(dfc['ts'], unit='s', errors='coerce').dt.tz_localize('UTC')
         dfc = dfc.dropna(subset=['date_time'])
-        dfc['k'] = dfc['instrument_name'].apply(lambda s: int(s.split('-')[2]) if isinstance(s, str) and len(s.split('-')) > 2 and s.split('-')[2].isdigit() else np.nan)
-        dfc['option_type'] = dfc['instrument_name'].apply(lambda s: s.split('-')[-1] if isinstance(s, str) and len(s.split('-')) > 2 else None)
-        dfc['expiry_datetime_col'] = pd.to_datetime(dfc['instrument_name'].str.split('-').str[1], format='%d%b%y', errors='coerce').dt.tz_localize('UTC').replace(hour=8)
+        dfc['k'] = pd.to_numeric(dfc['instrument_name'].str.split('-').str[2], errors='coerce')
+        dfc['option_type'] = dfc['instrument_name'].str.split('-').str[-1]
+        
+        # ===== THIS IS THE CRITICAL FIX FOR THE TypeError =====
+        expiries_series = pd.to_datetime(dfc['instrument_name'].str.split('-').str[1], format='%d%b%y', errors='coerce').dt.tz_localize('UTC')
+        dfc['expiry_datetime_col'] = expiries_series.dt.floor('D') + pd.Timedelta(hours=8)
+        # =======================================================
+        
         required_cols_final = ['k', 'option_type', 'mark_price_close', 'iv_close', 'expiry_datetime_col']
         dfc = dfc.dropna(subset=required_cols_final)
         return dfc.sort_values("date_time") if not dfc.empty else pd.DataFrame()
     except Exception as e:
         st.error(f"Error processing fetched data: {e}")
+        logging.error(f"Error in fetch_data processing block: {e}", exc_info=True)
         return pd.DataFrame()
-# This function MUST be defined before any plotting function that uses it.
-def get_scaled_marker_sizes(sizes_raw, min_marker_size_px=5, max_marker_size_px=10):
-    if not isinstance(sizes_raw, pd.Series) or sizes_raw.empty:
-        return []
-    if sizes_raw.isna().all():
-        return [min_marker_size_px] * len(sizes_raw)
-        
-    valid_sizes = sizes_raw.dropna()
-    if valid_sizes.empty:
-        return [min_marker_size_px] * len(sizes_raw)
 
-    abs_valid_sizes = valid_sizes.abs()
-
-    if len(abs_valid_sizes) == 1 or abs_valid_sizes.max() == abs_valid_sizes.min():
-        scaled_values = np.full(len(abs_valid_sizes), (min_marker_size_px + max_marker_size_px) / 2)
-    else:
-        # Avoid division by zero if all valid sizes are the same after abs()
-        if abs_valid_sizes.max() - abs_valid_sizes.min() == 0:
-             scaled_values = np.full(len(abs_valid_sizes), (min_marker_size_px + max_marker_size_px) / 2)
-        else:
-            normalized_sizes = (abs_valid_sizes - abs_valid_sizes.min()) / (abs_valid_sizes.max() - abs_valid_sizes.min())
-            scaled_values = min_marker_size_px + normalized_sizes * (max_marker_size_px - min_marker_size_px)
-
-    final_sizes = []
-    valid_idx = 0
-    for val in sizes_raw: # Iterate original to keep order and NaN positions
-        if pd.isna(val):
-            final_sizes.append(min_marker_size_px) # Default for NaN
-        else:
-            # Ensure valid_idx doesn't go out of bounds if scaled_values is shorter
-            # (shouldn't happen if logic is correct but good safeguard)
-            final_sizes.append(scaled_values.iloc[valid_idx] if valid_idx < len(scaled_values) else min_marker_size_px)
-            valid_idx +=1
-    return final_sizes
-# --- END: Definition of get_scaled_marker_sizes ---
-def fetch_funding_rates(exchange_instance, symbol='BTC/USDT', start_time=None, end_time=None):
-    if exchange_instance is None:
-        logging.warning("fetch_funding_rates: exchange_instance is None, cannot fetch funding rates.")
-        return pd.DataFrame()
+@st.cache_data(ttl=300)
+def fetch_kraken_data(coin="BTC", days=7, timeframe="5m", end_datetime=None):
     try:
-        markets = exchange_instance.load_markets()
-        if symbol not in markets:
-            logging.warning(f"fetch_funding_rates: Symbol {symbol} not found in markets for {exchange_instance.id}")
-            return pd.DataFrame()
-        since = int(start_time.timestamp() * 1000) if start_time else None
-        hist = exchange_instance.fetch_funding_rate_history(symbol=symbol, since=since)
-        if not hist:
-            logging.info(f"fetch_funding_rates: No funding rate history returned for {symbol}.")
-            return pd.DataFrame()
-        data = [{'date_time': pd.to_datetime(e['timestamp'], unit='ms', utc=True),
-                 'raw_funding_rate': e['fundingRate'],
-                 'funding_rate': e['fundingRate'] * 365 * 3}
-                for e in hist if not (end_time and pd.to_datetime(e['timestamp'], unit='ms', utc=True) > end_time)]
-        return pd.DataFrame(data)
-    except Exception as e: logging.error(f"Error fetching funding rates for {symbol}: {e}"); return pd.DataFrame()
-
-def fetch_kraken_data(coin="BTC", days=7, timeframe="5m"):
-    try:
-        k = ccxt.kraken(); now = dt.datetime.now(dt.timezone.utc); start = now - dt.timedelta(days=days)
-        ohlcv = k.fetch_ohlcv(f"{coin}/USD", timeframe=timeframe, since=int(start.timestamp()*1000))
+        k = ccxt.kraken()
+        end_ts = int(end_datetime.timestamp() * 1000) if end_datetime else None
+        start_datetime = (end_datetime or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(days=days)
+        start_ts = int(start_datetime.timestamp() * 1000)
+        ohlcv = k.fetch_ohlcv(f"{coin}/USD", timeframe=timeframe, since=start_ts, params={'until': end_ts} if end_ts else {})
         if not ohlcv: return pd.DataFrame()
         df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
         df["date_time"] = pd.to_datetime(df["timestamp"], unit="ms", errors='coerce').dt.tz_localize("UTC")
         return df.dropna(subset=['date_time']).sort_values("date_time").reset_index(drop=True)
-    except Exception as e: st.error(f"Error fetching Kraken {timeframe} data: {e}"); return pd.DataFrame()
+    except Exception as e:
+        st.error(f"Error fetching Kraken {timeframe} data for {coin}: {e}")
+        return pd.DataFrame()
 
-# ===== THIS IS THE CRITICAL FIX =====
 def get_valid_expiration_options(current_date_utc, instruments_list, coin):
-    """
-    Correctly filters expiration dates for the selected coin from the master instrument list.
-    """
     if not instruments_list: return []
     exp_dates = set()
     for instr in instruments_list:
         try:
             instr_name = instr.get("instrument_name", "")
-            # This 'if' statement is the crucial fix. It ensures we only look at BTC or ETH instruments.
             if instr_name.startswith(f"{coin}-"):
                 parts = instr_name.split("-")
                 if len(parts) >= 3 and parts[-1] in ['C', 'P']:
@@ -242,10 +187,12 @@ def get_valid_expiration_options(current_date_utc, instruments_list, coin):
         except Exception:
             continue
     return sorted(list(exp_dates))
-# ==================================
-def get_option_instruments(instruments, option_type, expiry_str, coin):
-    return sorted([i["instrument_name"] for i in instruments if i.get("instrument_name","").startswith(f"{coin}-{expiry_str}") and i.get("instrument_name","").endswith(f"-{option_type}")])
 
+def get_option_instruments(instruments, option_type, expiry_str, coin):
+    return sorted([i["instrument_name"] for i in instruments if
+                   i.get("instrument_name", "").startswith(f"{coin}-{expiry_str}-") and i.get("instrument_name",
+                                                                                             "").endswith(
+                       f"-{option_type}")])
 # --- Greek Calculations ---
 def compute_delta(row, S, snapshot_time_utc, r=0.0):
     try:
