@@ -3298,7 +3298,6 @@ def display_mm_gamma_adjustment_analysis(dft_latest_snap, spot_price, snapshot_t
     logging.info(f"{log_prefix} Displayed MM gamma adjustment analysis.")    
 def main():
     st.set_page_config(layout="wide", page_title="Advanced Options Hedging & MM Dashboard")
-    login()
 
     if 'selected_coin' not in st.session_state: st.session_state.selected_coin = "BTC"
     if 'snapshot_time' not in st.session_state: st.session_state.snapshot_time = dt.datetime.now(dt.timezone.utc)
