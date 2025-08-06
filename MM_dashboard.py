@@ -3222,272 +3222,163 @@ def display_mm_gamma_adjustment_analysis(dft_latest_snap, spot_price, snapshot_t
     st.caption("This indicates the spot/perp hedge needed for the MM to become delta-neutral *after* also neutralizing gamma with the chosen option.")
     logging.info(f"{log_prefix} Displayed MM gamma adjustment analysis.")    
 def main():
-    st.set_page_config(layout="wide", page_title="Advanced Options Hedging & MM Dashboard")
-
     if 'selected_coin' not in st.session_state: st.session_state.selected_coin = "BTC"
-    if 'snapshot_time' not in st.session_state: st.session_state.snapshot_time = dt.datetime.now(dt.timezone.utc)
-    if 'risk_free_rate_input' not in st.session_state: st.session_state.risk_free_rate_input = 0.01 # Default RF rate
-    # Initialize session state for premium spike data if not already present
-    if 'max_spike_call' not in st.session_state: st.session_state.max_spike_call = 0.0
-    if 'max_spike_put' not in st.session_state: st.session_state.max_spike_put = 0.0
-
-    delta_df_for_dark_plot = pd.DataFrame()
-    hedge_actions_for_dark_plot = pd.DataFrame()
-    base_thresh_for_dark_plot = 0.2
-    is_dyn_thresh_for_dark_plot = False
-
-    st.title(f"{st.session_state.selected_coin} Options: Advanced Hedging & MM Perspective")
-    if st.sidebar.button("Logout"): st.session_state.logged_in = False; st.rerun()
-
+    
     st.sidebar.header("Configuration")
     coin_options = ["BTC", "ETH"]
-    current_coin_idx = coin_options.index(st.session_state.selected_coin) if st.session_state.selected_coin in coin_options else 0
-    selected_coin_widget = st.sidebar.selectbox("Cryptocurrency", coin_options, index=current_coin_idx, key="main_coin_select_adv_vFull2_final")
+    current_coin_idx = coin_options.index(st.session_state.selected_coin)
+    selected_coin_widget = st.sidebar.selectbox("Cryptocurrency", coin_options, index=current_coin_idx, key="main_coin_select")
+    
     if selected_coin_widget != st.session_state.selected_coin:
-        st.session_state.selected_coin = selected_coin_widget; st.rerun()
+        st.session_state.selected_coin = selected_coin_widget
+        st.rerun()
+
     coin = st.session_state.selected_coin
+    st.title(f"{coin} Options: Advanced Hedging & MM Perspective")
 
-    st.session_state.risk_free_rate_input = st.sidebar.number_input("Risk-Free Rate (Annualized)", value=st.session_state.risk_free_rate_input, min_value=0.0, max_value=0.2, step=0.001, format="%.3f", key="main_rf_rate_adv_vFull2_final")
-    risk_free_rate = st.session_state.risk_free_rate_input
-    st.session_state.snapshot_time = dt.datetime.now(dt.timezone.utc)
-
-    # ... (sidebar config for coin, RF rate, lookback_days) ...
-    coin = st.session_state.selected_coin # Make sure coin is defined
-
-
-    pair_sim_lookback_days = st.sidebar.number_input("Hist. Lookback (days)", min_value=7, max_value=365, value=30, step=7, key="pair_sim_lookback_days_adv_vFull2_final")
-    spot_merge_tolerance_minutes = st.sidebar.number_input("Spot Merge Tolerance (minutes)", min_value=1, max_value=240, value=15, step=1, key="spot_merge_tolerance_adv_vFull2_final")
-    df_krak_5m = fetch_kraken_data(coin=coin, days=max(10, pair_sim_lookback_days + 2))
-    
-    # >>> EXPLICITLY DEFINE df_spot_hist HERE, BEFORE IT'S USED <<<
-    df_spot_hist = df_krak_5m 
-    # Now df_spot_hist exists
-
-    spot_price = df_krak_5m["close"].iloc[-1] if not df_krak_5m.empty else np.nan
-    all_instruments_list = fetch_instruments()
-    if not all_instruments_list: st.error("Failed to fetch instruments list."); st.stop()
-    
-    current_snapshot_time = st.session_state.snapshot_time # Use a local variable
-    valid_expiries = get_valid_expiration_options(current_snapshot_time, all_instruments_list, coin)
-    if not valid_expiries: st.error(f"No valid expiries for {coin}."); st.stop()
-
-    # --- New Logic to Find Expiry with Highest OI for Default ---
-    default_exp_idx = 0 # Fallback default index
-    if valid_expiries: # Proceed only if there are valid expiries
-        expiry_oi_map = {} # To store total OI for each expiry date
-
-        with st.spinner("Fetching OI for default expiry selection..."): # Give user feedback
-            for expiry_dt_obj in valid_expiries:
-                expiry_str_for_filter = expiry_dt_obj.strftime("%d%b%y").upper()
-                # Get all instruments (calls and puts) for this specific expiry string and coin
-                instruments_for_this_expiry = [
-                    i["instrument_name"] for i in all_instruments_list 
-                    if i.get("instrument_name","").startswith(f"{coin}-{expiry_str_for_filter}-")
-                ]
-                
-                total_oi_for_expiry = 0
-                # Fetch tickers for these instruments (this can be slow if many instruments per expiry)
-                # Consider limiting the number of tickers fetched per expiry or fetching a subset
-                # For a very large number of expiries/instruments, this part needs optimization.
-                tickers_to_fetch_for_expiry = instruments_for_this_expiry[:50] # Limit to 50 per expiry for speed
-
-                for instr_name in tickers_to_fetch_for_expiry:
-                    ticker_info = fetch_ticker(instr_name) # Your existing cached function
-                    if ticker_info and pd.notna(ticker_info.get('open_interest')):
-                        total_oi_for_expiry += float(ticker_info.get('open_interest', 0))
-                
-                expiry_oi_map[expiry_dt_obj] = total_oi_for_expiry
-                time.sleep(0.05) # Small sleep to avoid hitting API rate limits if fetch_ticker isn't fully rate-limited
-
-        if expiry_oi_map: # If we successfully got OI for some expiries
-            # Find the expiry_dt_obj with the maximum total OI
-            best_expiry_by_oi = max(expiry_oi_map, key=expiry_oi_map.get)
-            
-            if best_expiry_by_oi in valid_expiries:
-                try:
-                    default_exp_idx = valid_expiries.index(best_expiry_by_oi)
-                    logging.info(f"Default expiry set to {best_expiry_by_oi.strftime('%d%b%y')} with OI: {expiry_oi_map[best_expiry_by_oi]}")
-                except ValueError:
-                    logging.warning(f"Could not find best OI expiry {best_expiry_by_oi} in valid_expiries list. Using fallback default.")
-                    # Fallback to your original logic if something goes wrong
-                    if len(valid_expiries) > 1: default_exp_idx = min(1, len(valid_expiries)-1)
-                    elif valid_expiries: default_exp_idx = 0
-
-            else: # Fallback if best_expiry_by_oi somehow isn't in valid_expiries (shouldn't happen)
-                logging.warning("Best OI expiry not in valid_expiries. Using fallback.")
-                if len(valid_expiries) > 1: default_exp_idx = min(1, len(valid_expiries)-1)
-                elif valid_expiries: default_exp_idx = 0
-        else: # Fallback if no OI data could be fetched
-            logging.warning("No OI data fetched for any expiry. Using fallback default expiry logic.")
-            if len(valid_expiries) > 1: default_exp_idx = min(1, len(valid_expiries)-1)
-            elif valid_expiries: default_exp_idx = 0
-    # --- End of New Logic for Default Expiry ---
-
-    selected_expiry = st.sidebar.selectbox(
-        "Choose Expiry",
-        valid_expiries,
-        index=default_exp_idx, # Use the determined default_exp_idx
-        format_func=lambda d: d.strftime("%d %b %Y"),
-        key=f"main_expiry_select_adv_vFull2_final_{coin}_oi_default" # New unique key
-    )
-    e_str = selected_expiry.strftime("%d%b%y").upper() if selected_expiry else "N/A"
-    all_calls_expiry = get_option_instruments(all_instruments_list, "C", e_str, coin)
-    all_puts_expiry = get_option_instruments(all_instruments_list, "P", e_str, coin)
-    all_instr_selected_expiry = sorted(all_calls_expiry + all_puts_expiry)
-    
-    # PASTE THE MOVED SIDEBAR CODE HERE, INDENTED:
     st.sidebar.markdown("---")
-    st.sidebar.subheader("Pair Delta Hedge Sim (OTM)")
-    sel_call_pair_default_idx = min(len(all_calls_expiry)-1, int(len(all_calls_expiry)*0.7)) if all_calls_expiry else 0
-    sel_call_pair = st.sidebar.selectbox("OTM Call:", options=sorted(all_calls_expiry, key=lambda x: int(x.split('-')[2])), index=sel_call_pair_default_idx, key=f"main_pair_call_adv_vFull2_final_{e_str}_{coin}", disabled=not all_calls_expiry)
-    sel_put_pair_default_idx = max(0, int(len(all_puts_expiry)*0.3)-1) if all_puts_expiry else 0
-    sel_put_pair = st.sidebar.selectbox("OTM Put:", options=sorted(all_puts_expiry, key=lambda x: int(x.split('-')[2])), index=sel_put_pair_default_idx, key=f"main_pair_put_adv_vFull2_final_{e_str}_{coin}", disabled=not all_puts_expiry)
+    st.sidebar.subheader("Analysis Snapshot Time (UTC)")
+    snapshot_date = st.sidebar.date_input("Date", dt.date.today())
+    snapshot_time = st.sidebar.time_input("Time", dt.datetime.now(dt.timezone.utc).time())
+    snapshot_datetime = dt.datetime.combine(snapshot_date, snapshot_time).replace(tzinfo=dt.timezone.utc)
+    st.sidebar.caption(f"Current analysis time: {snapshot_datetime.strftime('%Y-%m-%d %H:%M:%S %Z')}")
 
-    df_krak_5m = fetch_kraken_data(coin=coin, days=max(10, pair_sim_lookback_days + 2))
-    spot_price = df_krak_5m["close"].iloc[-1] if not df_krak_5m.empty else np.nan
-    st.header(f"Analysis: {coin} | Expiry: {e_str} | Spot: ${spot_price:,.2f}" if pd.notna(spot_price) else f"Analysis: {coin} | Expiry: {e_str} | Spot: N/A")
-    st.markdown(f"*Snapshot: {st.session_state.snapshot_time.strftime('%Y-%m-%d %H:%M:%S UTC')} | RF Rate: {risk_free_rate:.3%}*")
+    risk_free_rate = st.sidebar.number_input("Risk-Free Rate (Annualized)", value=0.01, min_value=0.0, max_value=0.2, step=0.001, format="%.3f")
+    pair_sim_lookback_days = st.sidebar.number_input("Hist. Lookback (days)", min_value=1, max_value=30, value=7, step=1)
+    
+    with st.spinner(f"Fetching {coin} market data..."):
+        df_krak_5m = fetch_kraken_data(coin=coin, days=max(10, pair_sim_lookback_days + 2), end_datetime=snapshot_datetime)
+        spot_price = df_krak_5m["close"].iloc[-1] if not df_krak_5m.empty else np.nan
+        all_instruments_list = fetch_instruments()
+        if not all_instruments_list: 
+            st.error("Failed to fetch instruments list."); st.stop()
+            
+        valid_expiries = get_valid_expiration_options(snapshot_datetime, all_instruments_list, coin)
+        
+        if not valid_expiries: 
+            st.error(f"No valid future expiries found for {coin}."); st.stop()
 
-    if not all_instr_selected_expiry: st.error(f"No options for {e_str}."); st.stop()
-    dft_raw = fetch_data(tuple(all_instr_selected_expiry), historical_lookback_days=pair_sim_lookback_days)
-    ticker_data = {instr: fetch_ticker(instr) for instr in all_instr_selected_expiry}
-    valid_tickers = {k for k,v in ticker_data.items() if v and isinstance(v.get('iv'), (int, float)) and v.get('iv',0) > 1e-4 and pd.notna(v.get('open_interest'))}
-    dft = dft_raw[dft_raw['instrument_name'].isin(valid_tickers)].copy() if not dft_raw.empty else pd.DataFrame()
-    if not dft.empty: dft['open_interest'] = dft['instrument_name'].map(lambda x: ticker_data.get(x,{}).get('open_interest',0.0)); dft['iv_close'] = pd.to_numeric(dft['iv_close'], errors='coerce')
+    default_exp_idx = 0
+    if valid_expiries:
+        with st.spinner(f"Finding highest OI expiry for {coin}..."):
+            all_instruments_for_expiries = [i["instrument_name"] for i in all_instruments_list if i.get("instrument_name", "").startswith(f"{coin}-")]
+            batch_ticker_data = fetch_ticker_batch(all_instruments_for_expiries)
+            expiry_oi_map = {}
+            for instr, data in batch_ticker_data.items():
+                if data and pd.notna(data.get('open_interest')):
+                    try:
+                        expiry_str = instr.split('-')[1]
+                        expiry_dt = dt.datetime.strptime(expiry_str, "%d%b%y").replace(tzinfo=dt.timezone.utc, hour=8)
+                        if expiry_dt > snapshot_datetime:
+                            expiry_oi_map[expiry_dt] = expiry_oi_map.get(expiry_dt, 0) + float(data['open_interest'])
+                    except (ValueError, IndexError):
+                        continue
+            if expiry_oi_map:
+                best_expiry_by_oi = max(expiry_oi_map, key=expiry_oi_map.get)
+                if best_expiry_by_oi in valid_expiries:
+                    default_exp_idx = valid_expiries.index(best_expiry_by_oi)
 
+    selected_expiry = st.sidebar.selectbox("Choose Expiry", valid_expiries, index=default_exp_idx, format_func=lambda d: d.strftime("%d %b %Y"), key=f"expiry_select_{coin}")
+    e_str = selected_expiry.strftime("%d%b%y").upper() if selected_expiry else "N/A"
+    
+    st.header(f"Analysis: {coin} | Expiry: {e_str} | Spot: ${spot_price:,.2f}" if pd.notna(spot_price) else f"Analysis: {coin} | Expiry: {e_str}")
+
+    all_instr_selected_expiry = get_option_instruments(all_instruments_list, "C", e_str, coin) + get_option_instruments(all_instruments_list, "P", e_str, coin)
+
+    if not all_instr_selected_expiry:
+        st.warning(f"No active option instruments found for {coin} with expiry {e_str}. Please select another expiry.")
+        st.stop()
+
+    dft_raw = fetch_data(tuple(all_instr_selected_expiry), historical_lookback_days=pair_sim_lookback_days, snapshot_datetime=snapshot_datetime)
+
+    if dft_raw.empty:
+        st.warning(f"No historical data could be fetched for any instruments for {e_str}. The analysis cannot proceed.")
+        st.info("💡 **Debug Tip:** If data is empty, check that the 'Analysis Snapshot Time' is set to today's date and a recent time. The app fetches data *before* this timestamp.")
+        st.stop()
+
+    ticker_data = {}
+    ticker_progress_bar = st.progress(0, text=f"Fetching latest ticker data for {len(all_instr_selected_expiry)} instruments...")
+    for i, instr in enumerate(all_instr_selected_expiry):
+        ticker_data[instr] = fetch_ticker(instr)
+        ticker_progress_bar.progress((i + 1) / len(all_instr_selected_expiry), text=f"Fetching latest ticker data... ({i+1}/{len(all_instr_selected_expiry)})")
+    ticker_progress_bar.empty()
+
+    valid_tickers = {k for k, v in ticker_data.items() if v and pd.notna(v.get('iv')) and v.get('iv') > 0 and pd.notna(v.get('open_interest'))}
+    dft = dft_raw[dft_raw['instrument_name'].isin(valid_tickers)].copy()
+    
+    if not dft.empty:
+        oi_map = {k: v.get('open_interest') for k, v in ticker_data.items() if v}
+        dft['open_interest'] = dft['instrument_name'].map(oi_map)
+        dft['iv_close'] = pd.to_numeric(dft['iv_close'], errors='coerce')
+    
+    if dft.empty:
+        st.warning(f"Data was fetched, but after filtering for valid tickers (with IV and OI), no instruments remained for expiry {e_str}. This can happen for very old expiries.")
+        st.stop()
+        
     dft_with_hist_greeks = pd.DataFrame()
     if not dft.empty and not df_krak_5m.empty:
-        # Ensure 'date_time' is datetime for merging
-        if not pd.api.types.is_datetime64_any_dtype(dft['date_time']):
-            dft['date_time'] = pd.to_datetime(dft['date_time'])
-        if not pd.api.types.is_datetime64_any_dtype(df_krak_5m['date_time']):
-            df_krak_5m['date_time'] = pd.to_datetime(df_krak_5m['date_time'])
-
         merged_hist = pd.merge_asof(
             dft.sort_values('date_time'), 
             df_krak_5m[['date_time','close']].rename(columns={'close':'spot_hist'}), 
             on='date_time', 
             direction='nearest', 
-            tolerance=pd.Timedelta(minutes=spot_merge_tolerance_minutes)
+            tolerance=pd.Timedelta(minutes=15)
         ).dropna(subset=['spot_hist'])
         
         if not merged_hist.empty:
-            with st.spinner("Calculating Greeks (Delta, Gamma, Vega, Theta, IV) on historical data..."):
+            with st.spinner("Calculating Historical Greeks..."):
                 temp_merged_hist = merged_hist.copy()
-                
-                # Ensure 'iv_close' column exists and is numeric.
-                # 'iv_close' is crucial for Vega and other calculations.
-                # It's used by compute_delta, compute_gamma, compute_vega, compute_theta (implicitly if they use T dependent on sigma)
-                if 'iv_close' not in temp_merged_hist.columns:
-                    if 'iv' in temp_merged_hist.columns: # Check for common alternative name
-                        temp_merged_hist.rename(columns={'iv': 'iv_close'}, inplace=True)
-                    else: # If no IV column found, create it as NaN and log a warning
-                        logging.warning("Historical data missing 'iv_close' or 'iv'. Greeks requiring IV will be NaN.")
-                        temp_merged_hist['iv_close'] = np.nan
-                temp_merged_hist['iv_close'] = pd.to_numeric(temp_merged_hist['iv_close'], errors='coerce')
+                temp_merged_hist['delta'] = temp_merged_hist.apply(lambda r: compute_delta(r, r['spot_hist'], r['date_time'], risk_free_rate), axis=1)
+                temp_merged_hist['gamma'] = temp_merged_hist.apply(lambda r: compute_gamma(r, r['spot_hist'], r['date_time'], risk_free_rate), axis=1)
+                temp_merged_hist['vega'] = temp_merged_hist.apply(lambda r: compute_vega(r, r['spot_hist'], r['date_time'], risk_free_rate), axis=1)
+                temp_merged_hist['theta'] = temp_merged_hist.apply(lambda r: compute_theta(r, r['spot_hist'], r['date_time'], risk_free_rate), axis=1)
+                dft_with_hist_greeks = temp_merged_hist.dropna(subset=['delta', 'gamma'])
 
-
-                # Calculate all necessary Greeks historically using r['spot_hist']
-                temp_merged_hist['delta'] = temp_merged_hist.apply(
-                    lambda r: compute_delta(r, r['spot_hist'], r['date_time'], risk_free_rate), axis=1
-                )
-                temp_merged_hist['gamma'] = temp_merged_hist.apply(
-                    lambda r: compute_gamma(r, r['spot_hist'], r['date_time'], risk_free_rate), axis=1
-                )
-                temp_merged_hist['vega'] = temp_merged_hist.apply(
-                    lambda r: compute_vega(r, r['spot_hist'], r['date_time'], risk_free_rate), axis=1
-                )
-                
-                # Placeholder for compute_theta - YOU NEED TO DEFINE compute_theta FUNCTION
-                # It will be similar to other Greek functions.
-                # For now, if you don't have it, we'll create a placeholder column.
-                if 'compute_theta' in globals() and callable(globals()['compute_theta']):
-                    temp_merged_hist['theta'] = temp_merged_hist.apply(
-                        lambda r: compute_theta(r, r['spot_hist'], r['date_time'], risk_free_rate), axis=1
-                    )
-                else:
-                    logging.warning("Function 'compute_theta' not found. Creating placeholder 'theta' column with dummy values for historical data. Flow residual will be less accurate.")
-                    # Example: A very rough theta estimate (e.g., option price / (days_to_expiry * 2) ) - this is highly simplified!
-                    # Or just a small negative number. For proper calculation, you need the BS theta formula.
-                    # For now, using a small negative value if TTM is positive, else 0.
-                    temp_merged_hist['theta_placeholder_days_to_expiry'] = (pd.to_datetime(temp_merged_hist['expiry_datetime_col']) - pd.to_datetime(temp_merged_hist['date_time'])).dt.total_seconds() / (24*3600)
-                    temp_merged_hist['theta'] = np.where(temp_merged_hist['theta_placeholder_days_to_expiry'] > 0, -0.005 * temp_merged_hist['mark_price_close'] / temp_merged_hist['theta_placeholder_days_to_expiry'], 0)
-                    temp_merged_hist['theta'] = temp_merged_hist['theta'].fillna(0) # fill any NaNs from division by zero
-                    temp_merged_hist.drop(columns=['theta_placeholder_days_to_expiry'], inplace=True)
-
-
-                # Define which columns are essential for dft_with_hist_greeks to be useful later
-                # If any of these are all NaN after calculation, it might indicate issues with input data (e.g., missing iv_close)
-                essential_greeks = ['delta', 'gamma', 'vega', 'theta', 'iv_close']
-                dft_with_hist_greeks = temp_merged_hist.dropna(subset=['delta', 'gamma']) # Keep rows if at least delta/gamma are valid
-                                                                                          # Other greeks might be NaN if inputs were missing
-                
-                for greek in essential_greeks:
-                    if greek not in dft_with_hist_greeks.columns:
-                        logging.warning(f"'{greek}' column is missing from dft_with_hist_greeks after calculations.")
-                    elif dft_with_hist_greeks[greek].isnull().all():
-                        logging.warning(f"'{greek}' column in dft_with_hist_greeks is entirely NaN. Check input data (e.g. 'iv_close' for vega/theta).")
-
-    else:
-        if dft.empty:
-            logging.info("dft is empty, cannot create dft_with_hist_greeks.")
-        if df_krak_5m.empty:
-            logging.info("df_krak_5m is empty, cannot create dft_with_hist_greeks.")
-    
-    # dft_latest creation (this part seems fine for its purpose)
     dft_latest = pd.DataFrame()
     if not dft.empty and pd.notna(spot_price):
-        # Ensure 'date_time' is datetime for idxmax
-        if not pd.api.types.is_datetime64_any_dtype(dft['date_time']):
-            dft['date_time'] = pd.to_datetime(dft['date_time'])
-
         dft_latest_idx = dft.groupby('instrument_name')['date_time'].idxmax()
         dft_latest = dft.loc[dft_latest_idx].copy()
-        
         if not dft_latest.empty:
-            # Ensure 'iv_close' is present and numeric for dft_latest as well
-            if 'iv_close' not in dft_latest.columns and 'iv' in dft_latest.columns:
-                dft_latest.rename(columns={'iv': 'iv_close'}, inplace=True)
-            elif 'iv_close' not in dft_latest.columns:
-                dft_latest['iv_close'] = np.nan
-            dft_latest['iv_close'] = pd.to_numeric(dft_latest['iv_close'], errors='coerce')
-
-            # Calculate Greeks for the latest snapshot using current spot_price
-            dft_latest['delta'] = dft_latest.apply(lambda r: compute_delta(r, spot_price, st.session_state.snapshot_time, risk_free_rate), axis=1)
-            dft_latest['gamma'] = dft_latest.apply(lambda r: compute_gamma(r, spot_price, st.session_state.snapshot_time, risk_free_rate), axis=1)
-            dft_latest['vega'] = dft_latest.apply(lambda r: compute_vega(r, spot_price, st.session_state.snapshot_time, risk_free_rate), axis=1)
-            dft_latest['charm'] = dft_latest.apply(lambda r: compute_charm(r, spot_price, st.session_state.snapshot_time, risk_free_rate), axis=1)
-            dft_latest['vanna'] = dft_latest.apply(lambda r: compute_vanna(r, spot_price, st.session_state.snapshot_time, risk_free_rate), axis=1)
-            
-            # GEX requires 'gamma' and 'open_interest'. 'open_interest' is added to 'dft' earlier.
-            if 'open_interest' not in dft_latest.columns and 'open_interest' in dft.columns:
-                # If dft_latest was a subset, map OI again or ensure it was carried over
-                oi_map = dft.set_index('instrument_name')['open_interest']
-                dft_latest['open_interest'] = dft_latest['instrument_name'].map(oi_map)
-
+            dft_latest['delta'] = dft_latest.apply(lambda r: compute_delta(r, spot_price, snapshot_datetime, risk_free_rate), axis=1)
+            dft_latest['gamma'] = dft_latest.apply(lambda r: compute_gamma(r, spot_price, snapshot_datetime, risk_free_rate), axis=1)
+            dft_latest['vega'] = dft_latest.apply(lambda r: compute_vega(r, spot_price, snapshot_datetime, risk_free_rate), axis=1)
+            dft_latest['charm'] = dft_latest.apply(lambda r: compute_charm(r, spot_price, snapshot_datetime, risk_free_rate), axis=1)
+            dft_latest['vanna'] = dft_latest.apply(lambda r: compute_vanna(r, spot_price, snapshot_datetime, risk_free_rate), axis=1)
             dft_latest['gex'] = dft_latest.apply(lambda r: compute_gex(r, spot_price, r.get('open_interest', np.nan)), axis=1)
-            
-            dft_latest = dft_latest.dropna(subset=['delta','gamma','vega']) # Base set of greeks for dft_latest to be useful
+            dft_latest = dft_latest.dropna(subset=['delta','gamma','vega'])
 
     def safe_plot_exec(plot_func, *args, **kwargs):
-        try: plot_func(*args, **kwargs)
-        except Exception as e: st.error(f"Plot error in {plot_func.__name__}: {e}"); logging.error(f"Plot error in {plot_func.__name__}", exc_info=True)
-
+        try:
+            plot_func(*args, **kwargs)
+        except Exception as e:
+            st.error(f"Plot error in {plot_func.__name__}: {e}")
+            logging.error(f"Plot error in {plot_func.__name__}", exc_info=True)
+            
     if not dft_latest.empty:
         ticker_list_latest_snap = build_ticker_list(dft_latest, ticker_data)
         if ticker_list_latest_snap:
-            safe_plot_exec(plot_open_interest_delta, ticker_list_latest_snap, spot_price)
-            safe_plot_exec(plot_delta_balance, ticker_list_latest_snap, spot_price)
-    st.markdown("---"); st.header(f"ITM Gamma Exposure Analysis (Expiry: {e_str})")
+            safe_plot_exec(plot_open_interest_delta, ticker_list_latest_snap, spot_price, coin)
+            safe_plot_exec(plot_delta_balance, ticker_list_latest_snap, spot_price, coin)
+
+    st.markdown("---")
+    st.header(f"ITM Gamma Exposure Analysis (Expiry: {e_str})")
     if not dft_with_hist_greeks.empty and not df_krak_5m.empty and pd.notna(spot_price) and selected_expiry:
-        plot_data_for_gex_adv = compute_and_plot_itm_gex_ratio(dft=dft_with_hist_greeks, df_krak_5m=df_krak_5m, spot_price_latest=spot_price, selected_expiry_obj=selected_expiry)
-    else: st.warning("Data insufficient for ITM GEX Analysis.")
-    st.markdown("---"); st.header("Standard Delta Hedging Simulations")
-    show_std_dh_sims = st.sidebar.checkbox("Show Standard Delta Hedging Simulations", True, key="adv_show_std_dh_sims_vFull2_final")
+        compute_and_plot_itm_gex_ratio(dft=dft_with_hist_greeks, df_krak_5m=df_krak_5m, spot_price_latest=spot_price, selected_expiry_obj=selected_expiry)
+    else:
+        st.warning("Data insufficient for ITM GEX Analysis.")
+        
+    delta_df_for_dark_plot = pd.DataFrame()
+    hedge_actions_for_dark_plot = pd.DataFrame()
+    base_thresh_for_dark_plot = 0.2
+    is_dyn_thresh_for_dark_plot = False
+
+    st.markdown("---")
+    st.header("Standard Delta Hedging Simulations")
+    show_std_dh_sims = st.sidebar.checkbox("Show Standard Delta Hedging Simulations", True)
     if show_std_dh_sims:
         if not dft_with_hist_greeks.empty and not df_krak_5m.empty and pd.notna(spot_price):
-            tc_bps_val_sidebar = st.sidebar.number_input("Transaction Cost (bps) for Sims", 0, 10, TRANSACTION_COST_BPS, 1, key="adv_tc_bps_val_sidebar_vFull2_final")
-            use_dyn_thresh_sidebar = st.sidebar.checkbox("Use Dynamic Threshold for Sims", True, key="adv_dh_dyn_thr_val_sidebar_vFull2_final")
+            tc_bps_val_sidebar = st.sidebar.number_input("Transaction Cost (bps) for Sims", 0, 10, TRANSACTION_COST_BPS, 1)
+            use_dyn_thresh_sidebar = st.sidebar.checkbox("Use Dynamic Threshold for Sims", True)
             
             hedge_instance_std = HedgeThalex(dft_with_hist_greeks, df_krak_5m, coin, use_dynamic_threshold=use_dyn_thresh_sidebar, transaction_cost_bps=tc_bps_val_sidebar)
             delta_df_std, hedge_actions_std = hedge_instance_std.run_loop(days=min(7, pair_sim_lookback_days))
@@ -3502,10 +3393,13 @@ def main():
 
             matrix_instance_std = MatrixHedgeThalex(dft_with_hist_greeks, df_krak_5m, coin, transaction_cost_bps=tc_bps_val_sidebar)
             state_df_mat_std, actions_df_mat_std = matrix_instance_std.run_loop(days=min(7, pair_sim_lookback_days))
-            if not state_df_mat_std.empty: plot_matrix_hedge_thalex(state_df_mat_std, actions_df_mat_std, coin)
+            if not state_df_mat_std.empty: 
+                plot_matrix_hedge_thalex(state_df_mat_std, actions_df_mat_std, coin)
+        else:
+            st.warning("Hedging simulations require historical option and spot data.")
             
     st.markdown("---")
-    if st.sidebar.checkbox("Show MM D-G Hedge Sim Plot", value=True, key="show_mm_dg_sim_main_plot_vFull2_final"):
+    if st.sidebar.checkbox("Show MM D-G Hedge Sim Plot", value=True):
         st.header("MM Delta-Gamma Hedging Simulation (Historical)")
         if not dft_with_hist_greeks.empty and not df_krak_5m.empty and selected_expiry and not dft_latest.empty:
             gamma_hedger_candidate_df = dft_latest[(dft_latest['option_type'] == 'C') & (dft_latest['k'] >= spot_price)].sort_values('k')
@@ -3532,26 +3426,18 @@ def main():
                         mm_dg_portfolio_state_df_sim, mm_dg_hedge_actions_df_sim = mm_dg_sim_instance.run_loop(days=min(5, pair_sim_lookback_days))
                     
                     if not mm_dg_portfolio_state_df_sim.empty: 
-                        plot_mm_delta_gamma_hedge( # Using your provided plotting function
-                            mm_dg_portfolio_state_df_sim, 
-                            mm_dg_hedge_actions_df_sim, 
-                            coin
-                        )
+                        plot_mm_delta_gamma_hedge(mm_dg_portfolio_state_df_sim, mm_dg_hedge_actions_df_sim, coin)
                     else: st.info("MM D-G Sim: Simulation produced no data.")
-                except ValueError as ve: 
-                    st.error(f"MM D-G Sim Initialization Error: {ve}", icon="⚠️")
-                    logging.error(f"MM D-G Sim Init Error: {ve}", exc_info=True)
                 except Exception as e_mm_sim: 
                     st.error(f"MM D-G Sim Runtime Error: {e_mm_sim}", icon="⚠️")
-                    logging.error(f"MM D-G Sim Runtime Error: {e_mm_sim}", exc_info=True)
             else: st.warning("MM D-G Sim: Could not find suitable Call option from latest snapshot to use as gamma hedger.")
         else: st.warning(f"MM D-G Sim: Cannot run simulation. Data missing (dft_with_hist_greeks, df_krak_5m, selected_expiry, or dft_latest).")
         
 
-    st.markdown("---"); st.header("Delta Hedging M2M Dashboard (Dark Theme)")
-    if st.sidebar.checkbox("Show Delta Hedging M2M Dashboard (Dark Style)", True, key="adv_show_dh_m2m_dark_dashboard_main_vFull3_final"):
-        if not delta_df_for_dark_plot.empty and pd.notna(spot_price) and \
-           base_thresh_for_dark_plot is not None and is_dyn_thresh_for_dark_plot is not None:
+    st.markdown("---")
+    st.header("Delta Hedging M2M Dashboard (Dark Theme)")
+    if st.sidebar.checkbox("Show Delta Hedging M2M Dashboard (Dark Style)", True):
+        if not delta_df_for_dark_plot.empty and pd.notna(spot_price):
             plot_hedging_summary_dashboard_dark_style(
                 portfolio_history_df=delta_df_for_dark_plot,
                 hedge_actions_df=hedge_actions_for_dark_plot,
@@ -3563,258 +3449,68 @@ def main():
         else:
             st.info("Dark Dashboard: Data from 'Standard Delta Hedging Simulations' is not available or incomplete. Ensure standard simulation runs first.")
     
-# --- Section 4: Intraday Premium Spikes Analysis ---
-
-
-    st.markdown("---"); st.header("Market Maker Perspective")
+    st.markdown("---")
+    st.header("Market Maker Perspective")
     if not dft_latest.empty:
         st.subheader("Net Greek Exposures (Latest Snapshot - MM Short Book)")
         cols_greeks_adv = st.columns(5)
-        net_d_mm = -(dft_latest['delta'] * dft_latest.get('open_interest', pd.Series(0, index=dft_latest.index))).sum()
+        net_d_mm = -(dft_latest['delta'] * dft_latest.get('open_interest', 0)).sum()
         cols_greeks_adv[0].metric("Net Delta", f"{net_d_mm:,.2f}" if pd.notna(net_d_mm) else "N/A")
-        net_g_mm = -(dft_latest['gamma'] * dft_latest.get('open_interest', pd.Series(0, index=dft_latest.index))).sum()
+        net_g_mm = -(dft_latest['gamma'] * dft_latest.get('open_interest', 0)).sum()
         cols_greeks_adv[1].metric("Net Gamma", f"{net_g_mm:,.4f}" if pd.notna(net_g_mm) else "N/A")
-        net_v_mm = -(dft_latest['vega'] * dft_latest.get('open_interest', pd.Series(0, index=dft_latest.index))).sum()
+        net_v_mm = -(dft_latest['vega'] * dft_latest.get('open_interest', 0)).sum()
         cols_greeks_adv[2].metric("Net Vega", f"{net_v_mm:,.0f}" if pd.notna(net_v_mm) else "N/A")
-        net_va_mm = -(dft_latest.get('vanna', pd.Series(0, index=dft_latest.index)) * dft_latest.get('open_interest', pd.Series(0, index=dft_latest.index))).sum()
+        net_va_mm = -(dft_latest.get('vanna', 0) * dft_latest.get('open_interest', 0)).sum()
         cols_greeks_adv[3].metric("Net Vanna", f"{net_va_mm:,.0f}" if pd.notna(net_va_mm) else "N/A")
-        net_ch_mm = -(dft_latest.get('charm', pd.Series(0, index=dft_latest.index)) * dft_latest.get('open_interest', pd.Series(0, index=dft_latest.index))).sum()
+        net_ch_mm = -(dft_latest.get('charm', 0) * dft_latest.get('open_interest', 0)).sum()
         cols_greeks_adv[4].metric("Net Charm", f"{net_ch_mm:,.2f}" if pd.notna(net_ch_mm) else "N/A")
-        display_mm_gamma_adjustment_analysis(dft_latest, spot_price, st.session_state.snapshot_time, risk_free_rate)
+        display_mm_gamma_adjustment_analysis(dft_latest, spot_price, snapshot_datetime, risk_free_rate)
     else: st.warning("Latest snapshot data (dft_latest) is empty for MM Perspective.")
-    # Inside main() function, ensure this block is correctly indented
-    # relative to the rest of your main() function's code.
-    # It should come after dft_with_hist_greeks, df_spot_hist, spot_price, 
-    # and dft_latest are defined and populated.
-
+    
     st.markdown("---")
     st.header("Intraday Option Flow Indicators (Last 500 Mins)")
-
-    # 0. Prepare recent data
     if not dft_with_hist_greeks.empty:
-        # Ensure 'date_time' is datetime before comparison
-        if not pd.api.types.is_datetime64_any_dtype(dft_with_hist_greeks['date_time']):
-            dft_with_hist_greeks['date_time'] = pd.to_datetime(dft_with_hist_greeks['date_time'])
-
         current_time = dft_with_hist_greeks['date_time'].max()
+        df_recent_options = dft_with_hist_greeks[dft_with_hist_greeks['date_time'] > (current_time - pd.Timedelta(minutes=500))].copy()
         
-        df_recent_options = dft_with_hist_greeks[
-            dft_with_hist_greeks['date_time'] > (current_time - pd.Timedelta(minutes=500))
-        ].copy()
-        
-        # Simulate 'pct_change_N_min' for demo if not present
-        # In a real system, this would involve comparing current prices to prices N minutes ago.
         if 'pct_change_N_min' not in df_recent_options.columns and not df_recent_options.empty:
             if 'mark_price_close' in df_recent_options.columns and 'instrument_name' in df_recent_options.columns:
                 df_recent_options = df_recent_options.sort_values(['instrument_name', 'date_time'])
-                # Calculate pct_change relative to the first price in this 30-min window for each instrument
                 df_recent_options['start_price_window'] = df_recent_options.groupby('instrument_name')['mark_price_close'].transform('first')
-                
-                # Avoid division by zero or NaN if start_price_window is 0 or NaN
                 df_recent_options['pct_change_N_min'] = np.where(
                     (df_recent_options['start_price_window'].notna()) & (df_recent_options['start_price_window'] != 0),
                     ((df_recent_options['mark_price_close'] - df_recent_options['start_price_window']) / df_recent_options['start_price_window']) * 100,
-                    0 # Default to 0 if start price is invalid
+                    0
                 )
                 df_recent_options['pct_change_N_min'] = df_recent_options['pct_change_N_min'].fillna(0)
             else:
-                df_recent_options['pct_change_N_min'] = 0.0 # Default if necessary columns are missing
-                logging.warning("Flow Indicators: Could not calculate 'pct_change_N_min' due to missing 'mark_price_close' or 'instrument_name'.")
+                df_recent_options['pct_change_N_min'] = 0.0
 
-
-        # 1. Aggregated Spike Activity
         if not df_recent_options.empty and pd.notna(spot_price):
-            # Ensure necessary columns for calculate_aggregated_spike_activity are present
-            # 'option_type', 'k' are needed for OTM/ATM classification
             if 'option_type' in df_recent_options.columns and 'k' in df_recent_options.columns:
-                spike_activity_results = calculate_aggregated_spike_activity(
-                    df_recent_options, 
-                    spot_price,
-                    spike_threshold_pct=1.0, 
-                    time_window_minutes=30 
-                )
+                spike_activity_results = calculate_aggregated_spike_activity(df_recent_options, spot_price, spike_threshold_pct=1.0, time_window_minutes=30)
                 st.text(spike_activity_results['summary_string'])
                 col1, col2, col3 = st.columns(3)
                 col1.metric("Total Spikes (1%)", spike_activity_results['total_spikes'])
                 col2.metric("Call Spike Ratio", f"{spike_activity_results['call_spike_ratio']:.0%}")
                 col3.metric("OTM Call Spikes", str(spike_activity_results['otm_call_spikes']))
             else:
-                st.warning("Flow Indicators: Missing 'option_type' or 'k' in recent options data for full spike activity analysis.")
+                st.warning("Flow Indicators: Missing 'option_type' or 'k' for full spike activity analysis.")
         elif df_recent_options.empty:
              st.info("No option data within the last 30 minutes to calculate spike activity.")
         elif pd.isna(spot_price):
-             st.warning("Spot price is N/A, cannot fully calculate spike activity (moneyness).")
-
+             st.warning("Spot price is N/A, cannot fully calculate spike activity.")
     else:
-        st.info("Historical option data (dft_with_hist_greeks) is empty. Cannot prepare recent data for flow indicators.")
-
-    # 2. Option Beta and Flow Residual (Example for a few selected strikes)
-    st.markdown("---")
-    st.subheader("Option Beta & Flow Residuals (Selected Strikes - Historical Window)")
-    if not dft_with_hist_greeks.empty and not df_spot_hist.empty: # df_spot_hist should be alias for df_krak_5m
-        example_instruments = []
-        if not dft_latest.empty and pd.notna(spot_price) and 'option_type' in dft_latest.columns and 'k' in dft_latest.columns:
-            atm_call_candidates = dft_latest[dft_latest['option_type']=='C']
-            if not atm_call_candidates.empty:
-                atm_call = atm_call_candidates.iloc[(atm_call_candidates['k'] - spot_price).abs().argsort()[:1]]
-                if not atm_call.empty: example_instruments.append(atm_call['instrument_name'].iloc[0])
-
-            atm_put_candidates = dft_latest[dft_latest['option_type']=='P']
-            if not atm_put_candidates.empty:
-                atm_put = atm_put_candidates.iloc[(atm_put_candidates['k'] - spot_price).abs().argsort()[:1]]
-                if not atm_put.empty: example_instruments.append(atm_put['instrument_name'].iloc[0])
-
-            otm_call_candidates = dft_latest[(dft_latest['option_type']=='C') & (dft_latest['k'] > spot_price * 1.05)]
-            if not otm_call_candidates.empty: 
-                example_instruments.append(otm_call_candidates.sort_values('k')['instrument_name'].iloc[0])
-        
-        if not example_instruments and 'instrument_name' in dft_with_hist_greeks.columns:
-            unique_instruments = dft_with_hist_greeks['instrument_name'].unique()
-            if len(unique_instruments) > 0:
-                example_instruments = list(unique_instruments[:min(3, len(unique_instruments))]) # Take up to 3
-        
-        if not example_instruments:
-            st.info("Could not select example instruments for Beta/Residual analysis.")
-
-        for instr_name in example_instruments:
-            st.markdown(f"--- \n#### Analysis for: `{instr_name}`")
-            df_instr_hist_full = dft_with_hist_greeks[dft_with_hist_greeks['instrument_name'] == instr_name].copy()
-            
-            if df_instr_hist_full.empty or len(df_instr_hist_full) < 20: # Need enough data
-                st.caption(f"Not enough historical data points for {instr_name} for detailed analysis.")
-                continue
-
-            # Ensure 'date_time' is datetime for merging
-            df_instr_hist_full['date_time'] = pd.to_datetime(df_instr_hist_full['date_time'])
-            df_spot_hist['date_time'] = pd.to_datetime(df_spot_hist['date_time']) # df_spot_hist is alias for df_krak_5m
-
-            # Data for Beta: Needs option price and spot price aligned
-            df_beta_data = pd.merge_asof(
-                df_instr_hist_full[['date_time', 'mark_price_close', 'delta']].sort_values('date_time'),
-                df_spot_hist[['date_time', 'close']].sort_values('date_time'),
-                on='date_time', direction='nearest', tolerance=pd.Timedelta(minutes=10)
-            ).dropna(subset=['mark_price_close', 'close', 'delta'])
-
-            if len(df_beta_data) > 12 : # Need more than window size for beta
-                beta_ts = calculate_option_beta(
-                    df_beta_data, # Pass the merged dataframe for option price and delta
-                    df_beta_data, # Pass it again for spot price (it has 'close' column)
-                    rolling_window=12 # e.g., 1 hour for 5-min data
-                )
-                if not beta_ts.empty and beta_ts.notna().any():
-                    latest_beta = beta_ts.iloc[-1]
-                    latest_delta = df_beta_data['delta'].iloc[-1]
-                    beta_diff_delta = latest_beta - latest_delta
-                    
-                    cols_beta = st.columns(2)
-                    cols_beta[0].metric(f"Latest Beta (1hr roll)", f"{latest_beta:.2f}")
-                    cols_beta[1].metric(f"Theoretical Delta", f"{latest_delta:.2f}")
-
-                    if abs(beta_diff_delta) > (abs(latest_delta) * 0.5) and abs(latest_delta) > 0.05 : # Significant if >50% of delta's value (and delta isn't tiny)
-                        pressure_type = "Buying" if beta_diff_delta > 0 else "Selling"
-                        cols_beta[0].warning(f"Beta deviates significantly! Suggests {pressure_type} pressure or IV change.")
-                        cols_beta[1].info(f"Beta - Delta: {beta_diff_delta:.2f}")
-                else:
-                    st.caption(f"Could not calculate Beta for {instr_name}.")
-            else:
-                st.caption(f"Not enough aligned data points for Beta calculation for {instr_name}.")
-
-            # Data for Flow Residual: Needs all greeks, IV, and spot_hist on the instrument df
-            required_cols_residual = ['date_time', 'mark_price_close', 'delta', 'gamma', 'theta', 'vega', 'iv_close']
-            df_flow_input = pd.merge_asof(
-                df_instr_hist_full[required_cols_residual].sort_values('date_time'),
-                df_spot_hist[['date_time', 'close']].rename(columns={'close':'spot_hist'}).sort_values('date_time'),
-                on='date_time', direction='nearest', tolerance=pd.Timedelta(minutes=10)
-            ).dropna(subset=['spot_hist'] + required_cols_residual) # Drop if any essential is NaN after merge
-
-            if len(df_flow_input) > 20:
-                flow_residual_full_greeks_ts, spot_adjusted_flow_ts = calculate_flow_residual(df_flow_input)
-                
-                if spot_adjusted_flow_ts.notna().any():
-                    cumulative_spot_adjusted_flow = spot_adjusted_flow_ts.cumsum()
-                    latest_spot_adj_flow = spot_adjusted_flow_ts.iloc[-1]
-                    
-                    fig_spot_adj_flow = go.Figure()
-                    fig_spot_adj_flow.add_trace(go.Scatter(
-                        x=df_flow_input['date_time'].iloc[1:], # as diff() makes first NaN
-                        y=cumulative_spot_adjusted_flow.iloc[1:],
-                        mode='lines', name='Cumulative Spot-Adjusted Flow'
-                    ))
-                    fig_spot_adj_flow.update_layout(
-                        title=f"Cumulative Spot-Adjusted Flow (Actual PremΔ - Delta-Predicted PremΔ)", 
-                        height=250, margin=dict(t=40,b=10,l=10,r=10), 
-                        template="plotly_dark" if st.get_option("theme.base") == "dark" else "plotly_white"
-                    )
-                    st.plotly_chart(fig_spot_adj_flow, use_container_width=True)
-                    
-                    pressure_interpretation = "Neutral"
-                    if pd.notna(latest_spot_adj_flow):
-                        if latest_spot_adj_flow > 0.01 * df_flow_input['mark_price_close'].iloc[-1] : # Example: residual > 1% of price
-                            pressure_interpretation = "Recent Buying Pressure Indicated"
-                        elif latest_spot_adj_flow < -0.01 * df_flow_input['mark_price_close'].iloc[-1] :
-                            pressure_interpretation = "Recent Selling Pressure Indicated"
-                    st.caption(f"Latest Spot-Adjusted Flow: {latest_spot_adj_flow:.4f}. Interpretation: {pressure_interpretation}")
-
-                else:
-                    st.caption(f"Spot-Adjusted Flow could not be calculated (all NaN) for {instr_name}.")
-                
-                # Optionally plot full greeks residual if useful
-                # if flow_residual_full_greeks_ts.notna().any():
-                # ... similar plotting logic for flow_residual_full_greeks_ts ...
-            else:
-                st.caption(f"Not enough data or missing greeks after merge for Flow Residual calculation for {instr_name}.")
-    else:
-        st.info("Historical option data (dft_with_hist_greeks) or spot data (df_spot_hist) is missing for detailed flow analysis.")
-# Inside main(), after dft_with_hist_greeks and df_krak_5m (aliased as df_spot_hist) are ready:
+        st.info("Historical option data is empty. Cannot prepare data for flow indicators.")
 
     st.markdown("---")
-    st.header("Aggregated Intraday Premium Activity")
-
-# Sidebar controls for the new plot
-    agg_method = st.sidebar.selectbox("Premium Aggregation Method", ['mean', 'sum'], index=0, key="agg_prem_method")
-    rolling_window_agg = st.sidebar.slider("Rolling Window for StdDev (periods)", 5, 60, 20, 5, key="rolling_window_agg_prem")
-    std_dev_agg = st.sidebar.number_input("StdDev Threshold for Spikes", 1.0, 5.0, 2.0, 0.1, key="std_dev_agg_prem")
-
-    if not dft_with_hist_greeks.empty and not df_spot_hist.empty: # df_spot_hist is df_krak_5m
-        safe_plot_exec(
-            plot_aggregated_intraday_premium_activity,
-            df_options_hist=dft_with_hist_greeks,
-            df_spot_hist=df_spot_hist, # Pass your Kraken data
-            coin_symbol=coin,
-            selected_expiry_str=e_str,
-            rolling_window_for_norm=rolling_window_agg,
-            std_dev_threshold=std_dev_agg,
-            aggregation_method=agg_method
-        )
-    else:
-        st.warning("Data insufficient for Aggregated Intraday Premium Activity plot.")
-    st.markdown("---")
-    st.header(f"Intraday Premium Spikes Analysis (Expiry: {e_str})")
-# Initialize session state keys more comprehensively
-    if 'max_spike_call_pct' not in st.session_state: st.session_state.max_spike_call_pct = 0.0
-    if 'max_spike_call_date' not in st.session_state: st.session_state.max_spike_call_date = None
-    if 'max_spike_put_pct' not in st.session_state: st.session_state.max_spike_put_pct = 0.0
-    if 'max_spike_put_date' not in st.session_state: st.session_state.max_spike_put_date = None
-
-    if not dft_with_hist_greeks.empty and not df_krak_5m.empty and pd.notna(spot_price) and e_str:
-        safe_plot_exec(
-            plot_intraday_premium_spikes, # Your modified version that sets session_state with dates
-            df_options_hist=dft_with_hist_greeks,
-            df_spot_hist=df_krak_5m,
-            coin_symbol=coin,
-            spot_price_latest=spot_price,
-            selected_expiry_str=e_str
-        )
-    else:
-        st.warning("Premium Spikes Analysis: Data insufficient for Intraday Premium Spikes.")
-        logging.warning(f"main: Skipping Premium Spikes: dft_with_hist_greeks empty? {dft_with_hist_greeks.empty}, df_krak_5m empty? {df_krak_5m.empty}, spot_price NaN? {pd.isna(spot_price)}, no expiry? {not e_str}")
-
-    st.markdown("---"); st.header("Raw Data Tables (Debug)")
-    with st.expander("dft_raw (Initial Fetch - Head)"): st.dataframe(dft_raw.head(20))
-    with st.expander("dft (After Current Ticker Filter - Head)"): st.dataframe(dft.head(20))
-    with st.expander("dft_with_hist_greeks (For Sims - Head)"): st.dataframe(dft_with_hist_greeks.head(20))
+    st.header("Raw Data Tables (Debug)")
+    with st.expander("dft_raw (Initial Fetch - Head)"):
+        st.dataframe(dft_raw.head(20))
+    with st.expander("dft (After Current Ticker Filter - Head)"):
+        st.dataframe(dft.head(20))
+    with st.expander("dft_with_hist_greeks (For Sims - Head)"):
+        st.dataframe(dft_with_hist_greeks.head(20))
 
     gc.collect()
     logging.info(f"--- ADVANCED Dashboard rendering complete for {coin} {e_str} ---")
-if __name__ == "__main__":
-    main()    
