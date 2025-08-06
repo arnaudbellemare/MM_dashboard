@@ -3514,3 +3514,6 @@ def main():
 
     gc.collect()
     logging.info(f"--- ADVANCED Dashboard rendering complete for {coin} {e_str} ---")
+    
+if __name__ == "__main__":
+    main()
