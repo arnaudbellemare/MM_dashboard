@@ -2860,7 +2860,42 @@ def plot_daily_oi_spikes_with_premium_comparison(
         max_oi_put = df_puts_daily['oi_thousands'].max()
         st.metric("Max Put OI Spike", f"{max_oi_put:.1f}K")     
 # --- START: New Plotting Function (Dark Style) with Y-Axis Fix ---
+def get_scaled_marker_sizes(sizes_raw, min_marker_size_px=5, max_marker_size_px=10):
+    """
+    Scales a series of raw sizes (like trade volume) to a reasonable pixel range for plotting markers.
+    Handles NaNs and empty series gracefully.
+    """
+    if not isinstance(sizes_raw, pd.Series) or sizes_raw.empty:
+        return []
+    if sizes_raw.isna().all():
+        return [min_marker_size_px] * len(sizes_raw)
+        
+    valid_sizes = sizes_raw.dropna()
+    if valid_sizes.empty:
+        return [min_marker_size_px] * len(sizes_raw)
 
+    abs_valid_sizes = valid_sizes.abs()
+
+    if len(abs_valid_sizes) == 1 or abs_valid_sizes.max() == abs_valid_sizes.min():
+        scaled_values = np.full(len(abs_valid_sizes), (min_marker_size_px + max_marker_size_px) / 2)
+    else:
+        # Avoid division by zero if all valid sizes are the same after abs()
+        if abs_valid_sizes.max() - abs_valid_sizes.min() == 0:
+             scaled_values = np.full(len(abs_valid_sizes), (min_marker_size_px + max_marker_size_px) / 2)
+        else:
+            normalized_sizes = (abs_valid_sizes - abs_valid_sizes.min()) / (abs_valid_sizes.max() - abs_valid_sizes.min())
+            scaled_values = min_marker_size_px + normalized_sizes * (max_marker_size_px - min_marker_size_px)
+
+    final_sizes = []
+    valid_idx = 0
+    for val in sizes_raw: # Iterate original to keep order and NaN positions
+        if pd.isna(val):
+            final_sizes.append(min_marker_size_px) # Default for NaN
+        else:
+            # Ensure valid_idx doesn't go out of bounds if scaled_values is shorter
+            final_sizes.append(scaled_values.iloc[valid_idx] if valid_idx < len(scaled_values) else min_marker_size_px)
+            valid_idx +=1
+    return final_sizes
 def plot_hedging_summary_dashboard_dark_style(
     portfolio_history_df: pd.DataFrame,
     hedge_actions_df: pd.DataFrame,
