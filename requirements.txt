@@ -1,0 +1,7 @@
+streamlit 
+scipy 
+pandas 
+requests 
+numpy 
+ccxt 
+plotly
